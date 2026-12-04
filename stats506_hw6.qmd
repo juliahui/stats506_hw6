@@ -1,0 +1,437 @@
+---
+title: "stats506_hw6"
+format: 
+  html: 
+    embed-resources: true
+editor: source
+---
+
+github repo: https://github.com/juliahui/stats506_hw6.git
+
+```{r}
+library(Rcpp)
+library(microbenchmark)
+library(lme4)
+library(tidyverse)
+library(ggplot2)
+library(future)
+library(roxygen2)
+library(parallel)
+```
+
+Problem 1: Rcpp - Sample Skewness
+
+a. write function called C_skewness() that calculates sample skewness;
+mean, 2nd central moment, 3rd central moment must be computed in C++
+```{r}
+#'Function to calculate sample skewness using Rcpp
+#'@param v vector of values for calculate sample skewness for
+#'@returns sample skewness
+cppFunction("
+double C_skewness(NumericVector v) {
+ double sum = 0;
+ double sum_num = 0;
+ double sum_denom = 0;
+ double n = v.length();
+  for (int i = 0; i < n; ++i){
+     sum += v[i];
+  }
+  double mean = sum / n;
+  for (int i = 0; i < n; ++i) {
+    sum_num += std::pow((v[i] - mean), 3);
+    sum_denom += std::pow((v[i] - mean), 2);
+  }
+  double numerator = (1 / n) * sum_num;
+  double denominator = std::pow(((1 / n) * sum_denom), (3.0/2.0));
+  return(numerator / denominator);
+}")
+```
+
+b. write a function called R_skewness() in base R, assume that the input 
+contains at least two finite observations and has nonzero variance
+```{r}
+#'Function to calculate sample skewness using base R
+#'@param v vector of values for calculate sample skewness for
+#'@returns sample skewness
+R_skewness <- function(v) {
+  n <- length(v)
+  v_mean <- mean(v)
+  numerator_sum = 0
+  denominator_sum = 0
+  for (i in 1:n) {
+    numerator_sum <- numerator_sum + ((v[i] - v_mean) ^ 3)
+    denominator_sum <- denominator_sum + ((v[i] - v_mean) ^ 2)
+  }
+  numerator <- (1/n) * numerator_sum
+  denominator <- ((1/n) * denominator_sum) ^ (3/2)
+  return(numerator / denominator)
+}
+```
+
+c. Generate a numerical vector of length 1,000 using set.seed(506) and rnorm(). 
+Compare the outputs from C_skewness() and R_skewness() using all.equal().
+```{r}
+set.seed(506)
+vector_c <- rnorm(1000)
+
+all.equal(C_skewness(vector_c), R_skewness(vector_c))
+```
+
+d.
+Generate numerical vectors of lengths 10^3, 10^5, and 10^6. 
+Use an appropriate benchmarking method to compare the computational performance 
+of your two functions. Report the results in a table.
+```{r}
+set.seed(506)
+vector_d1 <- rnorm(1000)
+vector_d2 <- rnorm(100000)
+vector_d3 <- rnorm(1000000)
+
+d1_benchmark <- microbenchmark(C_skewness(vector_d1), R_skewness(vector_d1))
+d2_benchmark <- microbenchmark(C_skewness(vector_d2), R_skewness(vector_d2))
+d3_benchmark <- microbenchmark(C_skewness(vector_d3), R_skewness(vector_d3))
+```
+
+```{r}
+results <- rbind(d1_benchmark, d2_benchmark, d3_benchmark)
+results
+```
+
+e. Briefly discuss whether Rcpp improves computational performance in this 
+example. Does the advantage change with the vector length?
+
+The Rcpp implementation has a consistently lower average time compared to the 
+base R implementation. The advantage gets a little bigger for 10^5 and 10^6 
+compared to 10^3, but there's not much difference between 10^5 and 10^6. 
+
+
+Problem 2 - Expanding on waldCI
+
+a.
+```{r}
+source("waldCI.R")
+```
+
+```{r}
+#bootstrap wald CI class, contains waldCI 
+bootstrapWaldCI <- setClass("bootstrapWaldCI", contains = "waldCI",
+                            slots = c(func = "function", data = "data.frame",
+                                      reps = "numeric", compute = "character",
+                                      bootstrap_estimates = "numeric"))
+
+setValidity("bootstrapWaldCI", function(object) {
+  error_messages <- character(0)
+  
+  #check if the number of reps is a single integer and at least 2
+  if(length(object@reps) != 1 | object@reps < 2 |
+     object@reps != round(object@reps)) {
+    error_messages <- c(error_messages,
+                        "Number of reps must be an integer and at least 2")
+  }
+  
+  #check that compute has valid input
+  if(!(object@compute %in% c("serial", "parallel"))) {
+    error_messages <- c(error_messages,
+                        "Compute must be either \"serial\" or \"parallel\"")
+  }
+
+  if(length(error_messages) == 0) {
+    return(TRUE)
+  } else {
+    return(error_messages)
+  }
+})
+```
+
+```{r}
+#'Function to do one bootstrap rep
+#'@param seed for setting the seed 
+#'@param func function, takes data set, returns scalar
+#'@param data dataset that we want to resample
+#'@return result of function being applied to one bootstrap rep
+one_bootstrap_rep <- function(seed, func, data) {
+  set.seed(seed)
+  #sample n rows with replacement, drop = FALSE: keeps as df even if only 1 col
+  boot_rows <- sample(nrow(data), replace = TRUE)
+  return(func(data[boot_rows, , drop = FALSE]))
+}
+
+#'Function to do bootstrapping
+#'@param func 
+#'@param data
+#'@param reps number of samples we want
+#'@param compute serial or parallel
+#'@return vector with bootstrap estimates
+bootstrap <- function(func, data, reps, compute) {
+  #want one set seed val for each rep
+  rep_seeds <- sample(1e6, reps)
+  
+  if(compute == "serial") {
+    bootstrap_estimates <- sapply(rep_seeds, one_bootstrap_rep,
+                                  func = func, data = data)
+  } else {
+    #sockets instead of forks; don't go over total num cores
+    cl <- makeCluster(max(1, detectCores() - 1))
+    #func and data passed as extra args, workers get copies
+    bootstrap_estimates <- unlist(parLapply(cl, rep_seeds, one_bootstrap_rep,
+                                            func = func, data = data))
+    stopCluster(cl)
+  }
+  
+  if(!is.numeric(bootstrap_estimates) || length(bootstrap_estimates) != reps) {
+    stop(paste("func has to return one numeric value"))
+  }
+  return(bootstrap_estimates)
+  
+}
+```
+
+```{r}
+#'Function for bootstrapWaldCI constructor
+#'@param func
+#'@param data
+#'@param reps default: 1000 bootstrap samples
+#'@param level default: 95% CI
+#'@param compute default: serial
+#'@return bootstrapWaldCI object
+makeBootstrapCI <- function(func, data, reps = 1000, level = 0.95,
+                            compute = "serial") {
+  if(!(compute %in% c("serial", "parallel"))) {
+    stop(paste("Compute must be either \"serial\" or \"parallel\""))
+  }
+  
+  if(level <= 0 | level >= 1) {
+    stop(paste("Confidence level must be between 0 and 1"))
+  }
+  
+  if(length(reps) != 1 || reps < 2 || reps != round(reps)) {
+    stop(paste("Number of reps must be a single integer of at least 2"))
+  }
+  
+  #make sure data is a data.frame object
+  data <- as.data.frame(data)
+  bootstrap_estimates <- bootstrap(func, data, reps, compute)
+  wald_ci <- waldCI_constructor(conf_lvl = level, mean = func(data),
+                                  se = sd(bootstrap_estimates))
+  
+  return(new("bootstrapWaldCI", wald_ci, func = func, data = data,
+             reps = reps, compute = compute,
+             bootstrap_estimates = bootstrap_estimates))
+}
+
+
+setGeneric("rebootstrap", function(object) {
+  standardGeneric("rebootstrap")
+})
+setMethod("rebootstrap", "bootstrapWaldCI", function(object) {
+  return(makeBootstrapCI(object@func, object@data, reps = object@reps,
+                         level = level(object), compute = object@compute))
+})
+```
+
+b. Show your code works by executing the following. 
+```{r}
+set.seed(506)
+ci1 <- makeBootstrapCI(function(x) mean(x$y),
+                       ggplot2::diamonds,
+                       reps = 1000)
+ci1
+rebootstrap(ci1)
+```
+
+Compare and comment on the performance of the two compute methods.
+```{r}
+serial_time <- system.time(
+  ci1_serial <- makeBootstrapCI(function(x) mean(x$y), ggplot2::diamonds,
+                                reps = 1000, compute = "serial"))
+
+parallel_time <- system.time(
+  ci1_parallel <- makeBootstrapCI(function(x) mean(x$y), ggplot2::diamonds,
+                                  reps = 1000, compute = "parallel"))
+
+ci1_serial
+ci1_parallel
+rbind(serial = serial_time, parallel = parallel_time)[, 1:3]
+```
+
+They both gave about the same answers, only parallel was faster than serial.
+
+c. Write a function called dispCoef that takes in data (based upon mtcars; 
+it must take in a generic data for the bootstrap) and fits the model: 
+mpg ~  cyl + disp + wt. It should return the coefficient associated with disp. 
+```{r}
+#'Function to get coefficient for disp
+#'@param gen_data dataset you want to use
+#'@return disp coefficient from fitted model
+dispCoef <- function(gen_data) {
+  mod <- lm(mpg ~  cyl + disp + wt, data = gen_data)
+  return(unname(mod$coefficients["disp"])) 
+}
+
+set.seed(506)
+
+ci2 <- makeBootstrapCI(dispCoef,
+                       mtcars,
+                       reps = 1000)
+ci2
+rebootstrap(ci2)
+```
+
+Compare and comment on the performance of the two compute methods.
+```{r}
+serial_time <- system.time(
+  ci2_serial <- makeBootstrapCI(func = dispCoef, mtcars, reps = 1000, 
+                                compute = "serial")
+)
+parallel_time <- system.time(
+  ci2_parallel <- makeBootstrapCI(func = dispCoef, mtcars, reps = 1000, 
+                                  compute = "parallel")
+)
+ci2_serial
+ci2_parallel
+rbind(serial = serial_time, parallel = parallel_time)[, 1:3]
+```
+
+In this case, serial was a little faster than parallel.
+
+Problem 3 - Large data
+```{r}
+source("ps06q3.R")
+```
+
+```{r}
+head(df)
+```
+
+a. Fit one model per country. Fit a mixed effects logistic regression model, 
+predicting course completion based upon prior GPA, number of forum posts, 
+number of quiz attempts, and a random effect for device type. 
+Standardize the predictors within each country. Generate some sort of 
+visualization of the estimated coefficients for number of forum posts in each 
+country.
+
+Report the running time (from system.time) for each of the 6 models.
+```{r}
+countries <- unique(df$country)
+countries
+```
+
+```{r}
+#'Function to fit model for each country
+#'@param chosen_country which country you want to fit model for 
+#'@returns fitted model 
+fit_model <- function(chosen_country) {
+  country_df <- df |>
+    #filter -> standardize within each country
+    filter(country == chosen_country) |> 
+    mutate(
+      prior_gpa = (prior_gpa - mean(prior_gpa)) / sd(prior_gpa),
+      forum_posts = (forum_posts - mean(forum_posts)) / sd(forum_posts),
+      quiz_attempts = (quiz_attempts - mean(quiz_attempts)) / sd(quiz_attempts),
+      device_type = as.factor(device_type)
+    ) 
+  glmer(completed_course ~ prior_gpa + forum_posts + quiz_attempts + 
+        (1 | device_type), data = country_df, family = binomial(link = "logit"))
+}
+```
+
+```{r}
+#get total time elapsed (for comparison later)
+#get time taken to fit each model + the fitted model
+total_time <- system.time({
+  #apply func to each country; func: fit model, save model + time to list
+  #model_fits: list of lists
+  model_fits <- lapply(countries, function(ctry) {
+    #get time taken to run fit_model 
+    fit_time <- system.time(mod <- fit_model(ctry))
+    #create + return list with the model + fit time for this country
+    list(model = mod, time = fit_time["elapsed"])
+  })
+})
+
+#add country names
+names(model_fits) <- countries
+
+#get models from list
+fitted_models <- lapply(model_fits, function(x) x[["model"]])
+
+#get each run time, make into table
+all_times <- data.frame(
+  country = countries,
+  seconds = sapply(model_fits, function(x) x[["time"]])
+)
+
+all_times
+total_time
+```
+
+```{r}
+#get forum_posts coeffs for each country
+coefs <- lapply(names(fitted_models), function(chosen_country) {
+  forum_row <- 
+    summary(fitted_models[[chosen_country]])$coefficients["forum_posts", ]}) |>
+  bind_rows() |>
+  mutate("Country" = names(fitted_models)) |> 
+  #just makes it first column
+  relocate("Country")
+coefs
+```
+
+```{r}
+ggplot(coefs, mapping = aes(x = Country, y = Estimate)) +
+  geom_pointrange(aes(ymin = Estimate - 1.96 * `Std. Error`,
+                      ymax = Estimate + 1.96 * `Std. Error`)) +
+  labs(title = "Estimated coefficient for forum posts by country", 
+       subtitle = "with Wald 95% CIs",
+       x = "Country",
+       y = "Estimated coefficient for number of forum posts") + 
+  theme_minimal() + 
+  theme(
+    axis.line = element_line(colour = "grey10"),
+    panel.grid.minor = element_blank(),
+    text = element_text(family = "serif"),
+    plot.title = element_text(hjust = 0.5, size = 15),
+    plot.subtitle = element_text(hjust = 0.5, size = 9),
+    axis.title.y = element_text(margin = margin(r = 10)),
+    axis.title.x = element_text(margin = margin(t = 10)),
+    plot.margin = margin(t = 20, r = 20, b = 15, l = 15)
+  )
+
+```
+
+b. Devise an approach that minimizes the running time of your script. 
+Report the running time of your entire script (running models and estimating 
+coefficients; no need for a new plot). Do not use a different package for the 
+models. Show that the results match those from part a).
+
+```{r}
+plan(multisession)
+```
+
+```{r}
+#to reduce time, use future package
+future_imp <- system.time({
+  f <- list()
+  for (cntry in countries) {
+    f[[cntry]] <- future({
+      fit_model(cntry)
+    })
+  }
+  fitted_future <- lapply(f, value)
+})
+```
+
+```{r}
+future_imp
+plan(sequential)
+```
+
+```{r}
+#check that the fixed effects are the same
+all.equal(lapply(fitted_models, fixef),
+          lapply(fitted_future[names(fitted_models)], fixef))
+```
+
+
+
+
